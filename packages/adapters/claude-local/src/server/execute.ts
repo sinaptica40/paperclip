@@ -1,4 +1,6 @@
+import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
+import { serverEnvironmentForRuns } from "@paperclipai/adapter-utils/host-process-policy";
 import { applyObservabilityEnvironment } from "@paperclipai/adapter-utils/agent-observability";
 import { createProviderStoppedBoundary } from "@paperclipai/adapter-utils/provider-stopped-boundary";
 import { createUsageCheckpointLog } from "@paperclipai/adapter-utils/usage-checkpoint";
@@ -18,6 +20,7 @@ import {
   adapterExecutionTargetUsesManagedHome,
   adapterExecutionTargetUsesPaperclipBridge,
   describeAdapterExecutionTarget,
+  adapterExecutionTargetSetupEnv,
   ensureAdapterExecutionTargetCommandResolvable,
   ensureAdapterExecutionTargetLocalWorkspace,
   ensureAdapterExecutionTargetRuntimeCommandInstalled,
@@ -107,6 +110,7 @@ import {
   createClaudeAcpExecutor,
   resolveClaudeExecutionEngineForRun,
 } from "./acp.js";
+import { resolveManagedApiKeyBilling } from "./acp-billing.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const executeClaudeAcp = createClaudeAcpExecutor();
@@ -313,8 +317,9 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     env[key] = value;
   }
 
-  if (isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? process.env.ANTHROPIC_BASE_URL)) {
-    env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? process.env.ANTHROPIC_CUSTOM_HEADERS);
+  const serverEnv = await serverEnvironmentForRuns();
+  if (isOpenRouterUrl(env.ANTHROPIC_BASE_URL ?? serverEnv.ANTHROPIC_BASE_URL)) {
+    env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders(env.ANTHROPIC_CUSTOM_HEADERS ?? serverEnv.ANTHROPIC_CUSTOM_HEADERS);
   }
   if (authToken) {
     env.PAPERCLIP_API_KEY = authToken;
@@ -330,18 +335,19 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     asNumber(config.timeoutSec, 0),
   );
   const graceSec = asNumber(config.graceSec, 20);
+  const setupEnv = await adapterExecutionTargetSetupEnv(executionTarget, env, runtimeEnv);
   await ensureAdapterExecutionTargetRuntimeCommandInstalled({
     runId,
     target: executionTarget,
     installCommand: runtimeCommandSpec?.installCommand,
     detectCommand: runtimeCommandSpec?.detectCommand,
     cwd,
-    env: runtimeEnv,
+    env: setupEnv,
     timeoutSec,
     graceSec,
     onLog,
   });
-  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, runtimeEnv, {
+  await ensureAdapterExecutionTargetCommandResolvable(command, executionTarget, cwd, setupEnv, {
     installCommand: SANDBOX_INSTALL_COMMAND,
     timeoutSec,
   });
@@ -510,7 +516,10 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   );
   const modelEnv = executionTargetIsRemote ? env : effectiveEnv;
   const model = resolveClaudeModel(config.model, modelEnv);
-  const billingType = resolveClaudeBillingType(effectiveEnv);
+  const managedBilling = resolveManagedApiKeyBilling(config);
+  const billingProvider = managedBilling?.provider ?? "anthropic";
+  const billingBiller = managedBilling?.biller ?? (isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic");
+  const billingType = managedBilling?.billingType ?? resolveClaudeBillingType(effectiveEnv);
   const claudeSkillEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
   const desiredSkillNames = new Set(resolveClaudeDesiredSkillNames(config, claudeSkillEntries));
   // Keep per-run working-copy paths out of the content-addressed system prompt.
@@ -519,7 +528,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   let instructionsPathDirective = "";
   if (instructionsFilePath) {
     try {
-      const instructionsContent = await fs.readFile(instructionsFilePath, "utf-8");
+      const instructionsContent = await readInstructionsFile(ctx, instructionsFilePath);
       instructionsPathDirective =
         `Agent instructions for this run were loaded from ${instructionsFilePath}. ` +
         `Resolve any relative file references from ${instructionsFileDir}. ` +
@@ -998,7 +1007,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       const accountingLog = createUsageCheckpointLog(onLog, ctx.onUsage, stdout => {
         const parsed = consumeAccounting(stdout);
         return { usage: parsed.usage ?? undefined, usageBasis: "per_run", costUsd: parsed.costUsd,
-          provider: "anthropic", biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          provider: billingProvider, biller: billingBiller,
           billingType, model: Object.keys(parseObject(parsed.resultJson?.modelUsage)).length > 1 ? "mixed" : parsed.model || model,
             usageByModel: claudeModelReceipts(parsed.resultJson?.modelUsage), complete: parsed.resultJson !== null };
       });
@@ -1056,8 +1065,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           usageComplete: parsedStream.resultJson !== null,
           usage: parsedStream.usage ?? undefined,
           usageBasis: "per_run",
-          provider: "anthropic",
-          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          provider: billingProvider,
+          biller: billingBiller,
           model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
           usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
           billingType,
@@ -1126,8 +1135,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           usageComplete: parsedStream.resultJson !== null,
           usage: parsedStream.usage ?? undefined,
           usageBasis: "per_run",
-          provider: "anthropic",
-          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          provider: billingProvider,
+          biller: billingBiller,
           model: Object.keys(parseObject(parsedStream.resultJson?.modelUsage)).length > 1 ? "mixed" : parsedStream.model || model,
           usageByModel: claudeModelReceipts(parsedStream.resultJson?.modelUsage),
           billingType,
@@ -1322,8 +1331,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         sessionId: resolvedSessionId,
         sessionParams: resolvedSessionParams,
         sessionDisplayId: resolvedSessionId,
-        provider: "anthropic",
-        biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+        provider: billingProvider,
+        biller: billingBiller,
         model: Object.keys(parseObject(parsed.modelUsage)).length > 1 ? "mixed" : parsedStream.model || asString(parsed.model, model),
         billingType,
         costUsd: parsedStream.costUsd,
@@ -1381,8 +1390,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
           timedOut: false,
           errorMessage,
           errorCode: "claude_cli_version_incompatible",
-          provider: "anthropic",
-          biller: isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic",
+          provider: billingProvider,
+          biller: billingBiller,
           model,
           billingType,
           resultJson: {
